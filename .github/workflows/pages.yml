@@ -1,0 +1,91 @@
+name: ResumeSuper Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      local_only:
+        type: boolean
+        description: Deploy the editor without AI
+        default: false
+  push:
+    branches: [main]
+    paths: [source.sha]
+
+# Source code runs only in the read-only job. The deployment job never checks it out.
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'resumesuper/resumesuper.github.io' &&
+      github.ref == 'refs/heads/main' &&
+      (vars.PAGES_MODE == 'ai' || vars.PAGES_MODE == 'local') &&
+      (github.event_name == 'workflow_dispatch' ||
+        (vars.PAGES_AUTO_UPDATE == 'true' && github.event.created == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: resumesuper/resume-super
+          ref: main
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the reviewed commit from the public source main branch
+        run: |
+          set -euo pipefail
+          revision=$(cat source.sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          git -C source merge-base --is-ancestor "$revision" HEAD
+          git -C source checkout --detach "$revision"
+          test "$(git -C source rev-parse HEAD)" = "$revision"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: source/.nvmrc
+          package-manager-cache: false
+      - name: Build and exercise the chosen site offline
+        id: site
+        working-directory: source
+        env:
+          ENABLE_AI: ${{ vars.PAGES_MODE == 'ai' && inputs.local_only != true }}
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run check:notices
+          npx --no-install playwright install --with-deps chromium
+          if [[ "$ENABLE_AI" == "true" ]]; then
+            npm run build:pages
+            node scripts/check-pages.mjs
+            echo 'path=source/tmp/pages' >> "$GITHUB_OUTPUT"
+          else
+            npm run build:pages:local
+            node scripts/check-pages.mjs --local
+            echo 'path=source/tmp/pages-local' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ steps.site.outputs.path }}
+
+  deploy:
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Publish the verified static artifact
+        id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
